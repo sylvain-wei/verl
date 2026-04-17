@@ -109,6 +109,8 @@ class DAPORewardManager(AbstractRewardManager):
             score: float
             if isinstance(result, dict):
                 score = result["score"]
+                if "acc" not in result:
+                    result["acc"] = score
                 # Store the information including original reward
                 for key, value in result.items():
                     reward_extra_info[key].append(value)

@@ -102,6 +102,16 @@ def default_compute_score(
         from . import search_r1_like_qa_em
 
         res = search_r1_like_qa_em.compute_score(solution_str, ground_truth)
+    elif data_source == "allenai/IF_multi_constraints_upto5":
+        from . import if_multi_constraints
+
+        res = if_multi_constraints.compute_score(
+            data_source=data_source,
+            solution_str=solution_str,
+            ground_truth=ground_truth,
+            extra_info=extra_info,
+            **kwargs,
+        )
 
     else:
         raise NotImplementedError(f"Reward function is not implemented for {data_source=}")

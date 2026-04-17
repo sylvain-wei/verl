@@ -73,6 +73,38 @@ from verl.workers.config import DistillationConfig, EngineConfig
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 
+def _make_json_serializable(obj: Any) -> Any:
+    """Convert numpy/torch scalars to native python types so `json.dumps` won't crash.
+
+    NOTE: This is mainly used when dumping rollout/validation generations to JSONL.
+    """
+
+    # numpy scalar types (e.g., np.bool_, np.int64, np.float32) are not always accepted by json.dumps
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+
+    # torch scalars / tensors
+    if isinstance(obj, torch.Tensor):
+        if obj.numel() == 1:
+            return obj.item()
+        return obj.detach().cpu().tolist()
+
+    if isinstance(obj, dict):
+        return {str(k): _make_json_serializable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_make_json_serializable(v) for v in obj]
+    if isinstance(obj, set):
+        return [_make_json_serializable(v) for v in obj]
+
+    return obj
+
+
 def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, kl_penalty="kl"):
     """Apply KL penalty to the token-level rewards.
 
@@ -401,10 +433,9 @@ class RayPPOTrainer:
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
-    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path):
+    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, data_sources=None):
         """Dump rollout/validation samples as JSONL."""
         os.makedirs(dump_path, exist_ok=True)
-        filename = os.path.join(dump_path, f"{self.global_steps}.jsonl")
 
         n = len(inputs)
         base_data = {
@@ -419,15 +450,44 @@ class RayPPOTrainer:
             if len(v) == n:
                 base_data[k] = v
 
-        lines = []
-        for i in range(n):
-            entry = {k: v[i] for k, v in base_data.items()}
-            lines.append(json.dumps(entry, ensure_ascii=False))
+        def _write_jsonl(filename, index_list):
+            lines = []
+            for i in index_list:
+                entry = {k: _make_json_serializable(v[i]) for k, v in base_data.items()}
+                try:
+                    lines.append(json.dumps(entry, ensure_ascii=False))
+                except TypeError as e:
+                    # Help quickly locate which field isn't serializable.
+                    bad_fields = []
+                    for key, value in entry.items():
+                        try:
+                            json.dumps({key: value}, ensure_ascii=False)
+                        except TypeError:
+                            bad_fields.append((key, type(value).__name__))
+                    raise TypeError(f"{e}. Non-serializable fields: {bad_fields}") from e
 
-        with open(filename, "w") as f:
-            f.write("\n".join(lines) + "\n")
+            with open(filename, "w") as f:
+                f.write("\n".join(lines) + "\n")
 
-        print(f"Dumped generations to {filename}")
+            print(f"Dumped generations to {filename}")
+
+        # Always keep the original behavior: dump all samples into one file.
+        filename = os.path.join(dump_path, f"{self.global_steps}.jsonl")
+        _write_jsonl(filename, range(n))
+
+        # If data_sources are provided, additionally dump per-data-source files
+        if data_sources is not None:
+            assert len(data_sources) == n, f"data_sources length {len(data_sources)} != number of samples {n}"
+            unique_sources = sorted(set(data_sources))
+            for src in unique_sources:
+                safe_src = str(src).replace("/", "_")
+                sub_dir = os.path.join(dump_path, safe_src)
+                os.makedirs(sub_dir, exist_ok=True)
+                indices = [i for i, s in enumerate(data_sources) if s == src]
+                if len(indices) == 0:
+                    continue
+                sub_filename = os.path.join(sub_dir, f"{self.global_steps}.jsonl")
+                _write_jsonl(sub_filename, indices)
 
     def _log_rollout_data(
         self, batch: DataProto, reward_extra_infos_dict: dict, timing_raw: dict, rollout_data_dir: str
@@ -622,6 +682,8 @@ class RayPPOTrainer:
         # dump generations
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
         if val_data_dir:
+            data_sources = np.concatenate(data_source_lst, axis=0)
+
             self._dump_generations(
                 inputs=sample_inputs,
                 outputs=sample_outputs,
@@ -629,6 +691,7 @@ class RayPPOTrainer:
                 scores=sample_scores,
                 reward_extra_infos_dict=reward_extra_infos_dict,
                 dump_path=val_data_dir,
+                data_sources=data_sources,
             )
 
         for key_info, lst in reward_extra_infos_dict.items():
